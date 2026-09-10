@@ -23,9 +23,7 @@ jobs:
 
       - name: 필수 도구 설치
         run: |
-          pip install playwright pandas
-          playwright install chromium
-          playwright install-deps
+          pip install pandas requests
 
       - name: 옵션 가격 수집기 실행
         run: python option_collector.py
