@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import re
 import pandas as pd
 from datetime import datetime, timezone, timedelta
 from playwright.sync_api import sync_playwright
@@ -42,34 +43,50 @@ def extract_option_prices(page, target):
     url = target["url"]
     extracted_rows = []
     try:
-        try:
-            page.goto(url, wait_until="domcontentloaded", timeout=20000)
-        except Exception:
-            page.goto(url, timeout=15000)
-            
-        time.sleep(1.5)
+        page.goto(url, wait_until="networkidle", timeout=30000)
+        time.sleep(2.0)
 
-        state = page.evaluate("""
+        # 1차 시도: 브라우저 전역 객체 (__PRELOADED_STATE__ 또는 __NEXT_DATA__)
+        product_data = page.evaluate("""
             () => {
-                if (window.__PRELOADED_STATE__) {
-                    return window.__PRELOADED_STATE__;
+                if (window.__PRELOADED_STATE__ && window.__PRELOADED_STATE__.product) {
+                    const prod = window.__PRELOADED_STATE__.product;
+                    return prod.A || prod[Object.keys(prod)[0]] || null;
+                }
+                if (window.__NEXT_DATA__ && window.__NEXT_DATA__.props && window.__NEXT_DATA__.props.pageProps) {
+                    const props = window.__NEXT_DATA__.props.pageProps;
+                    return props.initialState?.product?.A || props.product || null;
                 }
                 return null;
             }
         """)
 
-        if not state:
-            return []
-
-        product_data = state.get("product", {}).get("A", {})
+        # 2차 시도: HTML 태그 직접 파싱
         if not product_data:
+            content = page.content()
+            match = re.search(r'window\.__PRELOADED_STATE__\s*=\s*({.+?});', content)
+            if match:
+                try:
+                    data = json.loads(match.group(1))
+                    prod = data.get("product", {})
+                    product_data = prod.get("A") or next(iter(prod.values()), None)
+                except Exception:
+                    pass
+
+        if not product_data:
+            print(f"       [확인 필요] {target['name']}: 상품 JSON 데이터를 찾지 못했습니다.")
             return []
 
-        base_price = product_data.get("benefitsView", {}).get("discountedSalePrice", 0)
-        if not base_price:
-            base_price = product_data.get("salePrice", 0)
+        # 기본가 추출
+        base_price = (
+            product_data.get("benefitsView", {}).get("discountedSalePrice")
+            or product_data.get("salePrice")
+            or 0
+        )
 
         combinations = product_data.get("optionCombinations", [])
+        
+        # 옵션이 없는 단일 상품
         if not combinations:
             extracted_rows.append({
                 "업체구분": target["store"],
@@ -82,6 +99,7 @@ def extract_option_prices(page, target):
             })
             return extracted_rows
 
+        # 옵션별 조합 파싱
         for comb in combinations:
             opt_names = [str(comb.get(k)) for k in ["optionName1", "optionName2", "optionName3"] if comb.get(k)]
             option_full_name = " / ".join(opt_names) if opt_names else "기본옵션"
