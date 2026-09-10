@@ -1,0 +1,40 @@
+name: 스마트스토어 옵션별 가격 추적기
+
+on:
+  schedule:
+    # 한국시간(KST) 매일 11:00, 16:00, 20:00 실행 (UTC: 02, 07, 11)
+    - cron: '0 2,7,11 * * *'
+  workflow_dispatch:
+
+jobs:
+  run-option-tracker:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: 코드 가져오기
+        uses: actions/checkout@v4
+
+      - name: 파이썬 설정
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: 필수 도구 설치
+        run: |
+          pip install playwright pandas
+          playwright install chromium
+          playwright install-deps
+
+      - name: 옵션 가격 수집기 실행
+        run: python option_collector.py
+
+      - name: 결과 CSV 저장 및 커밋
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add option_prices_summary.csv || exit 0
+          git commit -m "Auto update option prices: $(date '+%Y-%m-%d %H:%M:%S')" || exit 0
+          git pull --rebase origin main
+          git push origin main
