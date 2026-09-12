@@ -45,9 +45,8 @@ def fetch_product_options(page, target):
 
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        time.sleep(3.0)
+        time.sleep(2.5)
 
-        # 1. 브라우저 메모리의 state 객체에서 상품/옵션/가격 정확히 탐색
         data = page.evaluate("""
             () => {
                 let state = window.__PRELOADED_STATE__;
@@ -76,47 +75,61 @@ def fetch_product_options(page, target):
                 }
                 if (!prod) return null;
 
-                // 할인 판매가 우선 탐색
-                let basePrice = 0;
+                // 1) 정가 (원래 판매가)
+                const originalPrice = prod.salePrice || 0;
+
+                // 2) 실제 기본 할인가격 (benefitsView 우선 적용)
+                let discountedBasePrice = 0;
                 if (prod.benefitsView && prod.benefitsView.discountedSalePrice) {
-                    basePrice = prod.benefitsView.discountedSalePrice;
-                } else if (prod.salePrice) {
-                    basePrice = prod.salePrice;
+                    discountedBasePrice = prod.benefitsView.discountedSalePrice;
+                } else {
+                    discountedBasePrice = originalPrice;
                 }
 
-                const combinations = prod.optionCombinations || [];
-                const isSoldOut = prod.isSoldOut || (prod.stockQuantity !== undefined && prod.stockQuantity <= 0);
-
                 return {
-                    basePrice: basePrice,
-                    isSoldOut: isSoldOut,
-                    combinations: combinations
+                    originalPrice: originalPrice,
+                    discountedBasePrice: discountedBasePrice,
+                    isSoldOut: prod.isSoldOut || (prod.stockQuantity !== undefined && prod.stockQuantity <= 0),
+                    combinations: prod.optionCombinations || []
                 };
             }
         """)
 
-        # 2. state 데이터가 확보되었고 기본가가 정상(1,000원 이상)인 경우
-        if data and data.get("basePrice", 0) >= 1000:
-            base_price = int(data["basePrice"])
+        # 데이터 파싱
+        if data and data.get("discountedBasePrice", 0) >= 1000:
+            disc_base = int(data["discountedBasePrice"])
+            orig_base = int(data.get("originalPrice", disc_base))
             combinations = data.get("combinations", [])
 
+            # 단일 상품
             if not combinations:
                 extracted_rows.append({
                     "업체구분": target["store"],
                     "상품명": target["name"],
-                    "옵션명": "단일 상품 (옵션 없음)",
-                    "기본가": base_price,
-                    "추가금": 0,
-                    "최종판매가": base_price,
+                    "옵션_1단계": "-",
+                    "옵션_2단계": "-",
+                    "옵션_3단계": "-",
+                    "최종_조합옵션명": "단일 상품 (옵션 없음)",
+                    "기본정가": orig_base,
+                    "기본할인가": disc_base,
+                    "옵션추가금": 0,
+                    "최종결제가(할인가+옵션)": disc_base,
                     "품절여부": "품절" if data.get("isSoldOut") else "판매중"
                 })
                 return extracted_rows
 
+            # 다단계 옵션 조합 (1단계 > 2단계 > 3단계)
             for comb in combinations:
-                opt_names = [str(comb.get(k)) for k in ["optionName1", "optionName2", "optionName3"] if comb.get(k)]
-                option_full_name = " / ".join(opt_names) if opt_names else "기본옵션"
+                opt1 = str(comb.get("optionName1", "")).strip()
+                opt2 = str(comb.get("optionName2", "")).strip() if comb.get("optionName2") else ""
+                opt3 = str(comb.get("optionName3", "")).strip() if comb.get("optionName3") else ""
+
+                parts = [p for p in [opt1, opt2, opt3] if p]
+                full_option_name = " > ".join(parts) if parts else "기본옵션"
+
                 extra_price = int(comb.get("price", 0))
-                final_price = base_price + extra_price
+                final_pay_price = disc_base + extra_price
+
                 stock_qty = comb.get("stockQuantity", 0)
                 usable = comb.get("usable", True)
                 is_sold_out = "품절" if (stock_qty <= 0 or usable is False) else "판매중"
@@ -124,72 +137,20 @@ def fetch_product_options(page, target):
                 extracted_rows.append({
                     "업체구분": target["store"],
                     "상품명": target["name"],
-                    "옵션명": option_full_name,
-                    "기본가": base_price,
-                    "추가금": extra_price,
-                    "최종판매가": final_price,
+                    "옵션_1단계": opt1 if opt1 else "-",
+                    "옵션_2단계": opt2 if opt2 else "-",
+                    "옵션_3단계": opt3 if opt3 else "-",
+                    "최종_조합옵션명": full_option_name,
+                    "기본정가": orig_base,
+                    "기본할인가": disc_base,
+                    "옵션추가금": extra_price,
+                    "최종결제가(할인가+옵션)": final_pay_price,
                     "품절여부": is_sold_out
                 })
             return extracted_rows
 
-        # 3. Fallback: 실제 네이버 스마트스토어 메인 가격 태그 정밀 추출
-        print(f"       [DOM 정밀 탐색 진행] {target['name']}")
-        base_price_dom = 0
-        
-        # 스마트스토어의 실제 메인 가격 셀렉터들
-        selectors = [
-            "span._1LY7DqCnwR",
-            "strong._2-uvQuRWdq",
-            "span[class*='discountedSalePrice']",
-            "span[class*='Price_price'] em",
-            "div[class*='ProductSummary'] strong"
-        ]
-        for sel in selectors:
-            elem = page.query_selector(sel)
-            if elem:
-                txt = elem.inner_text().strip()
-                num = re.sub(r'[^0-9]', '', txt)
-                if num and int(num) >= 1000:
-                    base_price_dom = int(num)
-                    break
-
-        # 옵션 리스트 추출
-        option_elements = page.query_selector_all("ul[role='listbox'] li a, select option")
-        if option_elements:
-            for item in option_elements:
-                txt = item.inner_text().strip()
-                if not txt or "선택" in txt:
-                    continue
-
-                extra = 0
-                extra_match = re.search(r'\(([+-]?[\d,]+)원\)', txt)
-                if extra_match:
-                    extra = int(re.sub(r'[^0-9-]', '', extra_match.group(1)))
-
-                is_out = "품절" if "품절" in txt else "판매중"
-                clean_opt = re.sub(r'\(.*?\)', '', txt).strip()
-
-                final_price = (base_price_dom + extra) if base_price_dom > 0 else 0
-                extracted_rows.append({
-                    "업체구분": target["store"],
-                    "상품명": target["name"],
-                    "옵션명": clean_opt,
-                    "기본가": base_price_dom,
-                    "추가금": extra,
-                    "최종판매가": final_price,
-                    "품절여부": is_out
-                })
-
-        if not extracted_rows and base_price_dom >= 1000:
-            extracted_rows.append({
-                "업체구분": target["store"],
-                "상품명": target["name"],
-                "옵션명": "단일 상품 (옵션 없음)",
-                "기본가": base_price_dom,
-                "추가금": 0,
-                "최종판매가": base_price_dom,
-                "품절여부": "판매중"
-            })
+        if not extracted_rows:
+            print(f"       [확인 필요] {target['name']}: 정상 가격/옵션 데이터를 읽어오지 못했습니다.")
 
         return extracted_rows
 
@@ -223,12 +184,12 @@ def main():
 
         total = len(TARGET_PRODUCTS)
         for idx, target in enumerate(TARGET_PRODUCTS):
-            print(f"[{idx+1}/{total}] {target['store']} - {target['name']} 수집 중...")
+            print(f"\n[{idx+1}/{total}] {target['store']} - {target['name']} 수집 중...")
             options = fetch_product_options(page, target)
             for row in options:
                 row["수집일시"] = now_kst
                 all_data.append(row)
-                print(f"   - {row['옵션명']}: {row['최종판매가']:,}원 ({row['품절여부']})")
+                print(f"   [{row['최종_조합옵션명']}] 할인가: {row['기본할인가']:,}원 + 옵션: {row['옵션추가금']:,}원 ➡️ 최종결제가: {row['최종결제가(할인가+옵션)']:,}원 ({row['품절여부']})")
             time.sleep(1.0)
 
         browser.close()
@@ -236,7 +197,7 @@ def main():
     if all_data:
         df = pd.DataFrame(all_data)
         df.to_csv(OUTPUT_FILE, index=False, encoding="utf-8-sig")
-        print(f"\n[완료] 총 {len(all_data)}개 옵션 데이터가 '{OUTPUT_FILE}'에 저장되었습니다.")
+        print(f"\n[완료] 총 {len(all_data)}개 옵션 조합 데이터가 '{OUTPUT_FILE}'에 저장되었습니다.")
     else:
         print("\n[알림] 수집된 데이터가 없습니다.")
 
