@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import re
 import pandas as pd
 from datetime import datetime, timezone, timedelta
 from playwright.sync_api import sync_playwright
@@ -40,93 +41,150 @@ def load_cookies(context):
 
 def fetch_product_options(page, target):
     url = target["url"]
-    captured_data = {"product": None}
-
-    # 브라우저 내부에서 오가는 네트워크 응답 중 상품 상세 API 응답 캡처
-    def handle_response(response):
-        if "/i/v1/products/" in response.url and response.status == 200:
-            try:
-                captured_data["product"] = response.json()
-            except Exception:
-                pass
-
-    page.on("response", handle_response)
+    extracted_rows = []
 
     try:
-        page.goto(url, wait_until="commit", timeout=20000)
-        
-        # API 응답 도착 대기 (최대 5초)
-        start_t = time.time()
-        while captured_data["product"] is None and (time.time() - start_t) < 5.0:
-            time.sleep(0.3)
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        time.sleep(2.5)
 
-        # 응답 가로채기 실패 시 브라우저 내장 window.__PRELOADED_STATE__ 체크
-        product_data = captured_data["product"]
-        if not product_data:
-            state_data = page.evaluate("""
-                () => {
-                    try {
-                        if (window.__PRELOADED_STATE__ && window.__PRELOADED_STATE__.product) {
-                            const p = window.__PRELOADED_STATE__.product;
-                            return p.A || Object.values(p)[0] || null;
+        # 1. 브라우저 전역 스크립트 상태 객체에서 옵션 데이터 자동 검색
+        parsed_data = page.evaluate("""
+            () => {
+                let state = window.__PRELOADED_STATE__;
+                if (!state) {
+                    const scripts = Array.from(document.querySelectorAll('script'));
+                    for (const s of scripts) {
+                        const txt = s.textContent || '';
+                        if (txt.includes('__PRELOADED_STATE__')) {
+                            const m = txt.match(/__PRELOADED_STATE__\\s*=\\s*({.+?});/);
+                            if (m) {
+                                try { state = JSON.parse(m[1]); break; } catch(e) {}
+                            }
                         }
-                    } catch(e) {}
-                    return null;
+                    }
                 }
-            """)
-            if state_data:
-                product_data = state_data
+                if (!state) return null;
 
-        if not product_data:
-            print(f"       [확인 필요] {target['name']}: 옵션 데이터를 찾지 못했습니다.")
-            return []
+                // product 하위 객체 탐색
+                let product = null;
+                if (state.product) {
+                    for (const k of Object.keys(state.product)) {
+                        const val = state.product[k];
+                        if (val && (val.optionCombinations || val.benefitsView || val.salePrice)) {
+                            product = val;
+                            break;
+                        }
+                    }
+                }
 
-        benefits = product_data.get("benefitsView", {})
-        base_price = benefits.get("discountedSalePrice") or product_data.get("salePrice", 0)
-        combinations = product_data.get("optionCombinations", [])
-        extracted_rows = []
+                // product 직접 못 찾을 경우 A 객체 체크
+                if (!product && state.product && state.product.A) {
+                    product = state.product.A;
+                }
 
-        # 단일 상품 (옵션 없음)
-        if not combinations:
-            is_sold_out = "품절" if (product_data.get("isSoldOut", False) or product_data.get("stockQuantity", 1) <= 0) else "판매중"
+                if (!product) return null;
+
+                const benefits = product.benefitsView || {};
+                const basePrice = benefits.discountedSalePrice || product.salePrice || 0;
+                const combinations = product.optionCombinations || [];
+                const isSoldOut = product.isSoldOut || (product.stockQuantity !== undefined && product.stockQuantity <= 0);
+
+                return {
+                    basePrice: basePrice,
+                    isSoldOut: isSoldOut,
+                    combinations: combinations
+                };
+            }
+        """)
+
+        # 2. 파싱 성공 시 데이터 조합
+        if parsed_data and (parsed_data.get("basePrice") or parsed_data.get("combinations")):
+            base_price = int(parsed_data.get("basePrice", 0))
+            combinations = parsed_data.get("combinations", [])
+
+            if not combinations:
+                extracted_rows.append({
+                    "업체구분": target["store"],
+                    "상품명": target["name"],
+                    "옵션명": "단일 상품 (옵션 없음)",
+                    "기본가": base_price,
+                    "추가금": 0,
+                    "최종판매가": base_price,
+                    "품절여부": "품절" if parsed_data.get("isSoldOut") else "판매중"
+                })
+                return extracted_rows
+
+            for comb in combinations:
+                opt_names = [str(comb.get(k)) for k in ["optionName1", "optionName2", "optionName3"] if comb.get(k)]
+                option_full_name = " / ".join(opt_names) if opt_names else "기본옵션"
+                extra_price = int(comb.get("price", 0))
+                final_price = base_price + extra_price
+                stock_qty = comb.get("stockQuantity", 0)
+                usable = comb.get("usable", True)
+                is_sold_out = "품절" if (stock_qty <= 0 or usable is False) else "판매중"
+
+                extracted_rows.append({
+                    "업체구분": target["store"],
+                    "상품명": target["name"],
+                    "옵션명": option_full_name,
+                    "기본가": base_price,
+                    "추가금": extra_price,
+                    "최종판매가": final_price,
+                    "품절여부": is_sold_out
+                })
+            return extracted_rows
+
+        # 3. 브라우저 상태 실패 시 화면 DOM 직접 읽기 (Fallback)
+        print(f"       [DOM 탐색 진행] {target['name']}")
+        price_elem = page.query_selector("._1LY7DqCnwR, ._2-uvQuRWdq, span strong")
+        base_price_dom = 0
+        if price_elem:
+            cleaned = re.sub(r'[^0-9]', '', price_elem.inner_text())
+            if cleaned: base_price_dom = int(cleaned)
+
+        option_items = page.query_selector_all("ul[role='listbox'] li, select option")
+        if option_items:
+            for item in option_items:
+                txt = item.inner_text().strip()
+                if not txt or "선택" in txt: continue
+                
+                extra = 0
+                extra_match = re.search(r'\(([+-]?[\d,]+)원\)', txt)
+                if extra_match:
+                    extra = int(re.sub(r'[^0-9-]', '', extra_match.group(1)))
+                
+                is_out = "품절" if "품절" in txt else "판매중"
+                clean_opt = re.sub(r'\(.*?\)', '', txt).strip()
+
+                extracted_rows.append({
+                    "업체구분": target["store"],
+                    "상품명": target["name"],
+                    "옵션명": clean_opt,
+                    "기본가": base_price_dom,
+                    "추가금": extra,
+                    "최종판매가": base_price_dom + extra,
+                    "품절여부": is_out
+                })
+
+        if not extracted_rows and base_price_dom > 0:
             extracted_rows.append({
                 "업체구분": target["store"],
                 "상품명": target["name"],
                 "옵션명": "단일 상품 (옵션 없음)",
-                "기본가": int(base_price),
+                "기본가": base_price_dom,
                 "추가금": 0,
-                "최종판매가": int(base_price),
-                "품절여부": is_sold_out
+                "최종판매가": base_price_dom,
+                "품절여부": "판매중"
             })
-            return extracted_rows
 
-        # 옵션 목록 파싱
-        for comb in combinations:
-            opt_names = [str(comb.get(k)) for k in ["optionName1", "optionName2", "optionName3"] if comb.get(k)]
-            option_full_name = " / ".join(opt_names) if opt_names else "기본옵션"
-            extra_price = comb.get("price", 0)
-            final_price = int(base_price) + int(extra_price)
-            stock_qty = comb.get("stockQuantity", 0)
-            usable = comb.get("usable", True)
-            is_sold_out = "품절" if (stock_qty <= 0 or usable is False) else "판매중"
-
-            extracted_rows.append({
-                "업체구분": target["store"],
-                "상품명": target["name"],
-                "옵션명": option_full_name,
-                "기본가": int(base_price),
-                "추가금": int(extra_price),
-                "최종판매가": int(final_price),
-                "품절여부": is_sold_out
-            })
+        if not extracted_rows:
+            print(f"       [확인 필요] {target['name']}: 옵션 데이터를 찾지 못했습니다.")
 
         return extracted_rows
 
     except Exception as e:
         print(f"       [오류] {target['name']}: {str(e)}")
         return []
-    finally:
-        page.remove_listener("response", handle_response)
 
 def main():
     now_kst = (datetime.now(timezone.utc) + timedelta(hours=9)).strftime("%Y-%m-%d %H:%M:%S")
