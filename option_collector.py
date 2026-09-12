@@ -45,10 +45,10 @@ def fetch_product_options(page, target):
 
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        time.sleep(2.5)
+        time.sleep(3.0)
 
-        # 1. 브라우저 전역 스크립트 상태 객체에서 옵션 데이터 자동 검색
-        parsed_data = page.evaluate("""
+        # 1. 브라우저 메모리의 state 객체에서 상품/옵션/가격 정확히 탐색
+        data = page.evaluate("""
             () => {
                 let state = window.__PRELOADED_STATE__;
                 if (!state) {
@@ -63,31 +63,29 @@ def fetch_product_options(page, target):
                         }
                     }
                 }
-                if (!state) return null;
+                if (!state || !state.product) return null;
 
-                // product 하위 객체 탐색
-                let product = null;
-                if (state.product) {
+                let prod = state.product.A;
+                if (!prod) {
                     for (const k of Object.keys(state.product)) {
-                        const val = state.product[k];
-                        if (val && (val.optionCombinations || val.benefitsView || val.salePrice)) {
-                            product = val;
-                            break;
+                        if (state.product[k] && typeof state.product[k] === 'object') {
+                            prod = state.product[k];
+                            if (prod.optionCombinations || prod.benefitsView || prod.salePrice) break;
                         }
                     }
                 }
+                if (!prod) return null;
 
-                // product 직접 못 찾을 경우 A 객체 체크
-                if (!product && state.product && state.product.A) {
-                    product = state.product.A;
+                // 할인 판매가 우선 탐색
+                let basePrice = 0;
+                if (prod.benefitsView && prod.benefitsView.discountedSalePrice) {
+                    basePrice = prod.benefitsView.discountedSalePrice;
+                } else if (prod.salePrice) {
+                    basePrice = prod.salePrice;
                 }
 
-                if (!product) return null;
-
-                const benefits = product.benefitsView || {};
-                const basePrice = benefits.discountedSalePrice || product.salePrice || 0;
-                const combinations = product.optionCombinations || [];
-                const isSoldOut = product.isSoldOut || (product.stockQuantity !== undefined && product.stockQuantity <= 0);
+                const combinations = prod.optionCombinations || [];
+                const isSoldOut = prod.isSoldOut || (prod.stockQuantity !== undefined && prod.stockQuantity <= 0);
 
                 return {
                     basePrice: basePrice,
@@ -97,10 +95,10 @@ def fetch_product_options(page, target):
             }
         """)
 
-        # 2. 파싱 성공 시 데이터 조합
-        if parsed_data and (parsed_data.get("basePrice") or parsed_data.get("combinations")):
-            base_price = int(parsed_data.get("basePrice", 0))
-            combinations = parsed_data.get("combinations", [])
+        # 2. state 데이터가 확보되었고 기본가가 정상(1,000원 이상)인 경우
+        if data and data.get("basePrice", 0) >= 1000:
+            base_price = int(data["basePrice"])
+            combinations = data.get("combinations", [])
 
             if not combinations:
                 extracted_rows.append({
@@ -110,7 +108,7 @@ def fetch_product_options(page, target):
                     "기본가": base_price,
                     "추가금": 0,
                     "최종판매가": base_price,
-                    "품절여부": "품절" if parsed_data.get("isSoldOut") else "판매중"
+                    "품절여부": "품절" if data.get("isSoldOut") else "판매중"
                 })
                 return extracted_rows
 
@@ -134,39 +132,55 @@ def fetch_product_options(page, target):
                 })
             return extracted_rows
 
-        # 3. 브라우저 상태 실패 시 화면 DOM 직접 읽기 (Fallback)
-        print(f"       [DOM 탐색 진행] {target['name']}")
-        price_elem = page.query_selector("._1LY7DqCnwR, ._2-uvQuRWdq, span strong")
+        # 3. Fallback: 실제 네이버 스마트스토어 메인 가격 태그 정밀 추출
+        print(f"       [DOM 정밀 탐색 진행] {target['name']}")
         base_price_dom = 0
-        if price_elem:
-            cleaned = re.sub(r'[^0-9]', '', price_elem.inner_text())
-            if cleaned: base_price_dom = int(cleaned)
+        
+        # 스마트스토어의 실제 메인 가격 셀렉터들
+        selectors = [
+            "span._1LY7DqCnwR",
+            "strong._2-uvQuRWdq",
+            "span[class*='discountedSalePrice']",
+            "span[class*='Price_price'] em",
+            "div[class*='ProductSummary'] strong"
+        ]
+        for sel in selectors:
+            elem = page.query_selector(sel)
+            if elem:
+                txt = elem.inner_text().strip()
+                num = re.sub(r'[^0-9]', '', txt)
+                if num and int(num) >= 1000:
+                    base_price_dom = int(num)
+                    break
 
-        option_items = page.query_selector_all("ul[role='listbox'] li, select option")
-        if option_items:
-            for item in option_items:
+        # 옵션 리스트 추출
+        option_elements = page.query_selector_all("ul[role='listbox'] li a, select option")
+        if option_elements:
+            for item in option_elements:
                 txt = item.inner_text().strip()
-                if not txt or "선택" in txt: continue
-                
+                if not txt or "선택" in txt:
+                    continue
+
                 extra = 0
                 extra_match = re.search(r'\(([+-]?[\d,]+)원\)', txt)
                 if extra_match:
                     extra = int(re.sub(r'[^0-9-]', '', extra_match.group(1)))
-                
+
                 is_out = "품절" if "품절" in txt else "판매중"
                 clean_opt = re.sub(r'\(.*?\)', '', txt).strip()
 
+                final_price = (base_price_dom + extra) if base_price_dom > 0 else 0
                 extracted_rows.append({
                     "업체구분": target["store"],
                     "상품명": target["name"],
                     "옵션명": clean_opt,
                     "기본가": base_price_dom,
                     "추가금": extra,
-                    "최종판매가": base_price_dom + extra,
+                    "최종판매가": final_price,
                     "품절여부": is_out
                 })
 
-        if not extracted_rows and base_price_dom > 0:
+        if not extracted_rows and base_price_dom >= 1000:
             extracted_rows.append({
                 "업체구분": target["store"],
                 "상품명": target["name"],
@@ -176,9 +190,6 @@ def fetch_product_options(page, target):
                 "최종판매가": base_price_dom,
                 "품절여부": "판매중"
             })
-
-        if not extracted_rows:
-            print(f"       [확인 필요] {target['name']}: 옵션 데이터를 찾지 못했습니다.")
 
         return extracted_rows
 
